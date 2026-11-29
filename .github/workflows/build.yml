@@ -67,6 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           cp docs/backend/snapdragon/CMakeUserPresets.json .
+          sed -i 's/armv8.7a+fp16+dotprod+i8mm/armv8.2-a+fp16+dotprod/g' CMakeUserPresets.json
           docker run --rm -u "$(id -u):$(id -g)" \
             -v "$PWD:/workspace" -w /workspace --platform linux/amd64 \
             "$IMAGE" bash -c '

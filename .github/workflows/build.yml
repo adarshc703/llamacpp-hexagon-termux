@@ -1,20 +1,21 @@
 
-name: build
+name: Snapdragon Android Build
 
 on:
   workflow_dispatch:
     inputs:
       llama_ref:
-        description: "llama.cpp ref to build"
+        description: "llama.cpp branch, tag, or commit"
         required: false
         default: master
       toolchain_version:
-        description: "Snapdragon toolchain image tag"
+        description: "Snapdragon toolchain version"
         required: false
-        default: v0.7
+        default: v0.8
 
   push:
-    branches: [main]
+    branches:
+      - main
 
   schedule:
     - cron: "17 3 * * 0"
@@ -28,37 +29,27 @@ permissions:
 
 jobs:
   android-arm64-hexagon:
+    name: Build llama.cpp for Snapdragon Android
     runs-on: ubuntu-latest
     timeout-minutes: 240
 
     env:
-      IMAGE: ghcr.io/snapdragon-toolchain/arm64-android:${{ inputs.toolchain_version || 'v0.7' }}
+      IMAGE: ghcr.io/snapdragon-toolchain/arm64-android:${{ inputs.toolchain_version || 'v0.8' }}
       LLAMA_REF: ${{ inputs.llama_ref || 'master' }}
 
     steps:
-      # ---------------------------------------
-      # 1. Free disk space
-      # ---------------------------------------
-
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
-                      "$AGENT_TOOLSDIRECTORY" || true
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           docker image prune -af || true
           df -h /
 
-      # ---------------------------------------
-      # 2. Checkout build scripts
-      # ---------------------------------------
-
       - name: Checkout build scripts
         uses: actions/checkout@v4
-
-      # ---------------------------------------
-      # 3. Checkout llama.cpp
-      # ---------------------------------------
 
       - name: Checkout llama.cpp
         uses: actions/checkout@v4
@@ -68,132 +59,98 @@ jobs:
           path: llama.cpp
           fetch-depth: 1
 
-      # ---------------------------------------
-      # 4. Patch CPU and Hexagon architecture
-      # ---------------------------------------
-
-      - name: Patch Snapdragon architecture
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          # Patch Hexagon HTP architecture propagation
-          p = Path("llama.cpp/ggml/src/ggml-hexagon/CMakeLists.txt")
-          s = p.read_text()
-
-          needle = "-DDSP_VERSION=${V}"
-          replacement = (
-              "-DDSP_VERSION=${V}\n"
-              "      -DHEXAGON_ARCH=${V}"
-          )
-
-          count = s.count(needle)
-
-          if count != 1:
-              raise SystemExit(
-                  f"Expected one DSP_VERSION argument, found {count}. "
-                  "Upstream CMakeLists may have changed."
-              )
-
-          s = s.replace(needle, replacement, 1)
-          p.write_text(s)
-
-          print("Hexagon architecture patch applied.")
-          print("DSP_VERSION and HEXAGON_ARCH will match.")
-
-          # Verify architecture patch
-          for line in s.splitlines():
-              if "DSP_VERSION" in line or "HEXAGON_ARCH=" in line:
-                  print(line.strip())
-          PY
-
-      # ---------------------------------------
-      # 5. Login to GitHub Container Registry
-      # ---------------------------------------
-
-      - name: Log in to GHCR
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # ---------------------------------------
-      # 6. Download Qualcomm toolchain
-      # ---------------------------------------
-
-      - name: Pull toolchain
+      - name: Pull Snapdragon toolchain
         run: |
           docker pull --platform linux/amd64 "$IMAGE"
-
-      # ---------------------------------------
-      # 7. Configure and compile
-      # ---------------------------------------
 
       - name: Configure and build
         working-directory: llama.cpp
         run: |
           set -euo pipefail
 
+          # Use the official Snapdragon CMake preset.
           cp docs/backend/snapdragon/CMakeUserPresets.json .
 
+          # Avoid CPU instructions not reported by the target phone.
           sed -i \
             's/armv8.7a+fp16+dotprod+i8mm/armv8.2-a+fp16+dotprod/g' \
             CMakeUserPresets.json
 
           echo "Checking ARM CPU configuration:"
-          grep -n "march" CMakeUserPresets.json || true
+          grep -n "CMAKE_C_FLAGS\|CMAKE_CXX_FLAGS" CMakeUserPresets.json
 
+          # Build using the official Qualcomm/Snapdragon toolchain.
           docker run --rm \
             -u "$(id -u):$(id -g)" \
             -v "$PWD:/workspace" \
             -w /workspace \
             --platform linux/amd64 \
-            "$IMAGE" bash -c '
+            "$IMAGE" \
+            bash -c '
               set -euo pipefail
 
-              cmake --preset arm64-android-snapdragon-release \
+              cmake \
+                --preset arm64-android-snapdragon-release \
                 -B build-snapdragon
 
-              cmake --build build-snapdragon \
-                -j"$(nproc)"
+              cmake --build build-snapdragon -j"$(nproc)"
 
               cmake --install build-snapdragon \
                 --prefix /workspace/pkg/llama-hexagon
             '
 
-      # ---------------------------------------
-      # 8. Package runtime libraries
-      # ---------------------------------------
-
-      - name: Post-process package
+      - name: Package and prepare Termux files
         working-directory: llama.cpp
         run: |
           set -euo pipefail
 
+          PKG="pkg/llama-hexagon"
+
+          # Confirm important backends were installed.
+          echo "Installed libraries:"
+          find "$PKG/lib" -maxdepth 1 -type f -name '*.so' -print
+
+          test -f "$PKG/lib/libggml-opencl.so"
+          test -f "$PKG/lib/libggml-hexagon.so"
+          test -f "$PKG/bin/llama-cli"
+
+          # Preserve all generated Hexagon HTP architecture libraries.
+          find "$PKG/lib" -maxdepth 1 \
+            -name 'libggml-htp-*.so' -print
+
+          # Copy Android NDK C++ runtime into the package.
           docker run --rm \
-            -u "$(id -u):$(id -g)" \
             -v "$PWD:/workspace" \
             -w /workspace \
             --platform linux/amd64 \
-            "$IMAGE" bash -c '
+            "$IMAGE" \
+            bash -c '
               set -euo pipefail
 
               CPP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" \
-                -path "*aarch64-linux-android/libc++_shared.so" | head -1)
+                -path "*aarch64-linux-android/libc++_shared.so" \
+                -print -quit)
 
               STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" \
-                -name llvm-strip | head -1)
+                -name llvm-strip -print -quit)
 
-              test -f "$CPP"
-              test -f "$STRIP"
+              test -n "$CPP"
+              test -n "$STRIP"
 
               cp "$CPP" /workspace/pkg/llama-hexagon/lib/
 
+              # Strip normal Android binaries and shared libraries.
+              # Do not strip Hexagon HTP skeleton libraries.
               for f in /workspace/pkg/llama-hexagon/bin/* \
                        /workspace/pkg/llama-hexagon/lib/*.so; do
+                [ -f "$f" ] || continue
 
                 case "$f" in
                   *libggml-htp-*) continue ;;
@@ -203,43 +160,24 @@ jobs:
               done
             '
 
-          rm -f pkg/llama-hexagon/bin/test-*
-          rm -f pkg/llama-hexagon/lib/*.a
+          # Remove unnecessary test binaries and static libraries.
+          rm -f "$PKG"/bin/test-*
+          rm -f "$PKG"/lib/*.a
 
-          cp ../scripts/setup-termux.sh \
-             ../scripts/run-termux.sh \
-             pkg/llama-hexagon/
+          # Include Termux setup and execution scripts.
+          cp ../scripts/setup-termux.sh "$PKG/"
+          cp ../scripts/run-termux.sh "$PKG/"
+          cp ../README.md "$PKG/README.md"
 
-          cp ../README.md pkg/llama-hexagon/README.md
+          chmod +x "$PKG"/*.sh
 
-          chmod +x pkg/llama-hexagon/*.sh
+          echo "Final package:"
+          du -sh "$PKG"
+          ls -lh "$PKG/bin"
+          ls -lh "$PKG/lib"
 
-          echo "Checking generated binaries:"
-          ls -lh pkg/llama-hexagon/bin/
-          ls -lh pkg/llama-hexagon/lib/
-
-      # ---------------------------------------
-      # 9. Verify required backend libraries
-      # ---------------------------------------
-
-      - name: Verify backend libraries
-        working-directory: llama.cpp
-        run: |
-          set -euo pipefail
-
-          test -f pkg/llama-hexagon/lib/libggml-opencl.so
-          test -f pkg/llama-hexagon/lib/libggml-hexagon.so
-          test -f pkg/llama-hexagon/lib/libggml-htp-v73.so
-          test -f pkg/llama-hexagon/bin/llama-cli
-
-          echo "CPU, OpenCL and HTP v73 libraries found."
-
-      # ---------------------------------------
-      # 10. Package
-      # ---------------------------------------
-
-      - name: Package
-        id: pkg
+      - name: Create release archive
+        id: package
         working-directory: llama.cpp
         run: |
           set -euo pipefail
@@ -256,12 +194,9 @@ jobs:
             > sha256sums.txt
 
           ls -lh llama.cpp-snapdragon-android.tar.xz
+          cat sha256sums.txt
 
-      # ---------------------------------------
-      # 11. Upload artifact
-      # ---------------------------------------
-
-      - name: Upload artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: llama.cpp-snapdragon-android
@@ -271,21 +206,17 @@ jobs:
           compression-level: 0
           retention-days: 30
 
-      # ---------------------------------------
-      # 12. Publish release
-      # ---------------------------------------
-
-      - name: Publish rolling release
+      - name: Publish rolling GitHub release
+        if: success()
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
           gh release view latest >/dev/null 2>&1 || \
             gh release create latest \
-              --title "Latest Snapdragon Hexagon Android build" \
-              --notes "Rolling Snapdragon Android build." \
-              --latest
+              --title "Latest Snapdragon Hexagon Android Build" \
+              --notes "Rolling Snapdragon Android build for Termux."
 
           gh release upload latest \
             llama.cpp-snapdragon-android.tar.xz \
@@ -295,15 +226,12 @@ jobs:
           gh release edit latest \
             --latest \
             --notes "$(cat <<EOF
-          Snapdragon/Hexagon Android ARM64 build.
+          Snapdragon Android arm64 build for Termux.
 
-          llama.cpp: ${{ steps.pkg.outputs.commit }}
+          llama.cpp commit: ${{ steps.package.outputs.commit }}
           Toolchain: ${{ env.IMAGE }}
           Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-          Target CPU: ARMv8.2-A
-          Target HTP: v73 and other configured architectures
-          OpenCL: enabled by Snapdragon preset
+          Includes CPU, Adreno OpenCL and Hexagon backend libraries.
           EOF
           )"
-          

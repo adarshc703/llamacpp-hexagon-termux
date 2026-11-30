@@ -1,20 +1,22 @@
+
 name: build
 
 on:
   workflow_dispatch:
     inputs:
       llama_ref:
-        description: "llama.cpp ref to build (branch, tag or commit)"
+        description: "llama.cpp ref to build"
         required: false
         default: master
       toolchain_version:
-        description: "snapdragon-toolchain image tag"
+        description: "Snapdragon toolchain image tag"
         required: false
         default: v0.7
+
   push:
     branches: [main]
+
   schedule:
-    # weekly refresh against llama.cpp master
     - cron: "17 3 * * 0"
 
 concurrency:
@@ -28,10 +30,16 @@ jobs:
   android-arm64-hexagon:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+
     env:
       IMAGE: ghcr.io/snapdragon-toolchain/arm64-android:${{ inputs.toolchain_version || 'v0.7' }}
       LLAMA_REF: ${{ inputs.llama_ref || 'master' }}
+
     steps:
+      # ---------------------------------------
+      # 1. Free disk space
+      # ---------------------------------------
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
@@ -41,8 +49,16 @@ jobs:
           docker image prune -af || true
           df -h /
 
+      # ---------------------------------------
+      # 2. Checkout build scripts
+      # ---------------------------------------
+
       - name: Checkout build scripts
         uses: actions/checkout@v4
+
+      # ---------------------------------------
+      # 3. Checkout llama.cpp
+      # ---------------------------------------
 
       - name: Checkout llama.cpp
         uses: actions/checkout@v4
@@ -52,6 +68,51 @@ jobs:
           path: llama.cpp
           fetch-depth: 1
 
+      # ---------------------------------------
+      # 4. Patch CPU and Hexagon architecture
+      # ---------------------------------------
+
+      - name: Patch Snapdragon architecture
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Patch Hexagon HTP architecture propagation
+          p = Path("llama.cpp/ggml/src/ggml-hexagon/CMakeLists.txt")
+          s = p.read_text()
+
+          needle = "-DDSP_VERSION=${V}"
+          replacement = (
+              "-DDSP_VERSION=${V}\n"
+              "      -DHEXAGON_ARCH=${V}"
+          )
+
+          count = s.count(needle)
+
+          if count != 1:
+              raise SystemExit(
+                  f"Expected one DSP_VERSION argument, found {count}. "
+                  "Upstream CMakeLists may have changed."
+              )
+
+          s = s.replace(needle, replacement, 1)
+          p.write_text(s)
+
+          print("Hexagon architecture patch applied.")
+          print("DSP_VERSION and HEXAGON_ARCH will match.")
+
+          # Verify architecture patch
+          for line in s.splitlines():
+              if "DSP_VERSION" in line or "HEXAGON_ARCH=" in line:
+                  print(line.strip())
+          PY
+
+      # ---------------------------------------
+      # 5. Login to GitHub Container Registry
+      # ---------------------------------------
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -59,62 +120,146 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # ---------------------------------------
+      # 6. Download Qualcomm toolchain
+      # ---------------------------------------
+
       - name: Pull toolchain
-        run: docker pull --platform linux/amd64 "$IMAGE"
+        run: |
+          docker pull --platform linux/amd64 "$IMAGE"
+
+      # ---------------------------------------
+      # 7. Configure and compile
+      # ---------------------------------------
 
       - name: Configure and build
         working-directory: llama.cpp
         run: |
           set -euo pipefail
+
           cp docs/backend/snapdragon/CMakeUserPresets.json .
-          sed -i 's/armv8.7a+fp16+dotprod+i8mm/armv8.2-a+fp16+dotprod/g' CMakeUserPresets.json
-          docker run --rm -u "$(id -u):$(id -g)" \
-            -v "$PWD:/workspace" -w /workspace --platform linux/amd64 \
+
+          sed -i \
+            's/armv8.7a+fp16+dotprod+i8mm/armv8.2-a+fp16+dotprod/g' \
+            CMakeUserPresets.json
+
+          echo "Checking ARM CPU configuration:"
+          grep -n "march" CMakeUserPresets.json || true
+
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            --platform linux/amd64 \
             "$IMAGE" bash -c '
               set -euo pipefail
-              cmake --preset arm64-android-snapdragon-release -B build-snapdragon
-              cmake --build build-snapdragon -j"$(nproc)"
-              cmake --install build-snapdragon --prefix /workspace/pkg/llama-hexagon
+
+              cmake --preset arm64-android-snapdragon-release \
+                -B build-snapdragon
+
+              cmake --build build-snapdragon \
+                -j"$(nproc)"
+
+              cmake --install build-snapdragon \
+                --prefix /workspace/pkg/llama-hexagon
             '
+
+      # ---------------------------------------
+      # 8. Package runtime libraries
+      # ---------------------------------------
 
       - name: Post-process package
         working-directory: llama.cpp
         run: |
           set -euo pipefail
-          # ship the NDK libc++ and strip host-side binaries (skip Hexagon DSP skels)
-          docker run --rm -u "$(id -u):$(id -g)" \
-            -v "$PWD:/workspace" -w /workspace --platform linux/amd64 \
+
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            --platform linux/amd64 \
             "$IMAGE" bash -c '
               set -euo pipefail
+
               CPP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" \
-                    -path "*aarch64-linux-android/libc++_shared.so" | head -1)
-              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" -name llvm-strip | head -1)
+                -path "*aarch64-linux-android/libc++_shared.so" | head -1)
+
+              STRIP=$(find "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt" \
+                -name llvm-strip | head -1)
+
+              test -f "$CPP"
+              test -f "$STRIP"
+
               cp "$CPP" /workspace/pkg/llama-hexagon/lib/
-              for f in /workspace/pkg/llama-hexagon/bin/* /workspace/pkg/llama-hexagon/lib/*.so; do
-                case "$f" in *libggml-htp-*) continue ;; esac
+
+              for f in /workspace/pkg/llama-hexagon/bin/* \
+                       /workspace/pkg/llama-hexagon/lib/*.so; do
+
+                case "$f" in
+                  *libggml-htp-*) continue ;;
+                esac
+
                 "$STRIP" --strip-unneeded "$f" 2>/dev/null || true
               done
             '
-          # drop test binaries / static libs to keep the artifact small
-          rm -f pkg/llama-hexagon/bin/test-* pkg/llama-hexagon/lib/*.a
-          # make the tarball self-contained
-          cp ../scripts/setup-termux.sh ../scripts/run-termux.sh pkg/llama-hexagon/
+
+          rm -f pkg/llama-hexagon/bin/test-*
+          rm -f pkg/llama-hexagon/lib/*.a
+
+          cp ../scripts/setup-termux.sh \
+             ../scripts/run-termux.sh \
+             pkg/llama-hexagon/
+
           cp ../README.md pkg/llama-hexagon/README.md
+
           chmod +x pkg/llama-hexagon/*.sh
-          du -sh pkg/llama-hexagon
-          ls pkg/llama-hexagon/bin
+
+          echo "Checking generated binaries:"
+          ls -lh pkg/llama-hexagon/bin/
+          ls -lh pkg/llama-hexagon/lib/
+
+      # ---------------------------------------
+      # 9. Verify required backend libraries
+      # ---------------------------------------
+
+      - name: Verify backend libraries
+        working-directory: llama.cpp
+        run: |
+          set -euo pipefail
+
+          test -f pkg/llama-hexagon/lib/libggml-opencl.so
+          test -f pkg/llama-hexagon/lib/libggml-hexagon.so
+          test -f pkg/llama-hexagon/lib/libggml-htp-v73.so
+          test -f pkg/llama-hexagon/bin/llama-cli
+
+          echo "CPU, OpenCL and HTP v73 libraries found."
+
+      # ---------------------------------------
+      # 10. Package
+      # ---------------------------------------
 
       - name: Package
         id: pkg
         working-directory: llama.cpp
         run: |
           set -euo pipefail
+
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-          tar -cJf ../llama.cpp-snapdragon-android.tar.xz -C pkg llama-hexagon
+
+          tar -cJf ../llama.cpp-snapdragon-android.tar.xz \
+            -C pkg llama-hexagon
+
           cd ..
-          sha256sum llama.cpp-snapdragon-android.tar.xz > sha256sums.txt
+
+          sha256sum llama.cpp-snapdragon-android.tar.xz \
+            > sha256sums.txt
+
           ls -lh llama.cpp-snapdragon-android.tar.xz
+
+      # ---------------------------------------
+      # 11. Upload artifact
+      # ---------------------------------------
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -126,22 +271,39 @@ jobs:
           compression-level: 0
           retention-days: 30
 
+      # ---------------------------------------
+      # 12. Publish release
+      # ---------------------------------------
+
       - name: Publish rolling release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
           gh release view latest >/dev/null 2>&1 || \
             gh release create latest \
-              --title "Latest Snapdragon/Hexagon Android build" \
-              --notes "rolling release" --latest
-          gh release upload latest \
-            llama.cpp-snapdragon-android.tar.xz sha256sums.txt --clobber
-          gh release edit latest --latest --notes "$(cat <<EOF
-          Rolling Snapdragon/Hexagon Android (arm64) build for Termux.
+              --title "Latest Snapdragon Hexagon Android build" \
+              --notes "Rolling Snapdragon Android build." \
+              --latest
 
-          - llama.cpp: ggml-org/llama.cpp @ ${{ steps.pkg.outputs.commit }}
-          - toolchain: ${{ env.IMAGE }}
-          - workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          gh release upload latest \
+            llama.cpp-snapdragon-android.tar.xz \
+            sha256sums.txt \
+            --clobber
+
+          gh release edit latest \
+            --latest \
+            --notes "$(cat <<EOF
+          Snapdragon/Hexagon Android ARM64 build.
+
+          llama.cpp: ${{ steps.pkg.outputs.commit }}
+          Toolchain: ${{ env.IMAGE }}
+          Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          Target CPU: ARMv8.2-A
+          Target HTP: v73 and other configured architectures
+          OpenCL: enabled by Snapdragon preset
           EOF
           )"
+          
